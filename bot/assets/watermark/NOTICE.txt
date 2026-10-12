@@ -1,0 +1,17 @@
+Doubao watermark image source: kazutoiris/ai-watermark
+Repository: https://github.com/kazutoiris/ai-watermark
+Commit: c2470f7968eddd0af5985054d99cec40a46a6a30
+Original path: app/src/main/res/drawable/doubao_ai_watermark.png
+License: Anti 996 License Version 1.0 (Draft), reproduced in LICENSE-ai-watermark.txt.
+The Python integration is independently implemented for this bot.
+doubao-ai-source.png is the unmodified upstream PNG (which reads Doubao AI only).
+The upstream asset is retained as a reference with its original license.
+doubao.png is based on the transparent PNG supplied by the project owner:
+789da7329301780efe2e2180566a5ca73546902142388972.png (2318 x 955, LA).
+The supplied glyphs and spacing are preserved; no font is rasterized.
+Low-alpha black background residue is removed using a mask near the letters,
+and transparent margins are cropped. A subtle dark outline is then added.
+The prepared asset uses 70% of the source letter alpha and a 32% outline alpha.
+At runtime it is composited once at 16% of the image's short side,
+with right and bottom margins of 2% of the short side.
+The user-supplied asset is separate from the upstream reference PNG above.

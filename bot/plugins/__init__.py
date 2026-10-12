@@ -20,4 +20,5 @@ from . import (  # noqa: F401
     media,
     records,
     text,
+    watermark,
 )

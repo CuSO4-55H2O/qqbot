@@ -35,6 +35,7 @@ class FeatureName(StrEnum):
     QUERY_MIAOKA='query_miaoka'
     SMART_ROUTER='smart_router'
     DISHES='dishes'
+    DOUBAO_WATERMARK='doubao_watermark'
 
 class EventHandlerName(StrEnum):
     POKE='poke'
@@ -105,6 +106,7 @@ FEATURE_MANIFEST: dict[FeatureName, FeatureSpec] = {
     FeatureName.QUERY_MIAOKA: FeatureSpec('喵卡查询'),
     FeatureName.SMART_ROUTER: FeatureSpec('智能路由'),
     FeatureName.DISHES: FeatureSpec('吃什么'),
+    FeatureName.DOUBAO_WATERMARK: FeatureSpec('豆包水印'),
 }
 
 # 事件处理器的显示名。它们没有插件类、不进路由清单，所以单列。
