@@ -1,4 +1,4 @@
-"""回复单张图片并发送「豆包水印」，在本机合成后返回 PNG。"""
+"""回复单张图片并发送「豆包水印」，返回加水印的 PNG 或 GIF。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import base64
 import binascii
 import re
-import warnings
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -21,9 +20,7 @@ from constant import FeatureName
 from helper_fun import get_message
 
 
-MAX_INPUT_BYTES = 10 * 1024 * 1024
-MAX_OUTPUT_BYTES = 10 * 1024 * 1024
-MAX_PIXELS = 16_000_000
+MAX_GIF_FRAMES = 200
 DOWNLOAD_TIMEOUT = 15.0
 WATERMARK_PATH = Path(__file__).resolve().parents[1] / "assets" / "watermark" / "doubao.png"
 
@@ -61,9 +58,7 @@ def _extract_images(message: dict) -> list[dict[str, str]]:
             for match in _IMAGE.finditer(text)]
 
 
-def _check_size(data: bytes) -> bytes:
-    if len(data) > MAX_INPUT_BYTES:
-        raise WatermarkError("图片超过 10MB，请使用较小的图片")
+def _check_nonempty(data: bytes) -> bytes:
     if not data:
         raise WatermarkError("图片内容为空，请重新发送图片后再试")
     return data
@@ -84,10 +79,7 @@ def _read_local_image(file_value: str) -> bytes | None:
         path = Path(file_value)
         if not path.is_file():
             return None
-        if path.stat().st_size > MAX_INPUT_BYTES:
-            raise WatermarkError("图片超过 10MB，请使用较小的图片")
-        with path.open("rb") as image_file:
-            return _check_size(image_file.read(MAX_INPUT_BYTES + 1))
+        return _check_nonempty(path.read_bytes())
     except (OSError, ValueError) as exc:
         if isinstance(exc, WatermarkError):
             raise
@@ -104,15 +96,10 @@ async def _download_image(url: str) -> bytes:
                                      follow_redirects=True) as client:
             async with client.stream("GET", url) as response:
                 response.raise_for_status()
-                size = response.headers.get("content-length", "")
-                if size.isdigit() and int(size) > MAX_INPUT_BYTES:
-                    raise WatermarkError("图片超过 10MB，请使用较小的图片")
                 data = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                    if len(data) + len(chunk) > MAX_INPUT_BYTES:
-                        raise WatermarkError("图片超过 10MB，请使用较小的图片")
                     data.extend(chunk)
-                return _check_size(bytes(data))
+                return _check_nonempty(bytes(data))
 
 
 async def _read_image(source: dict[str, str]) -> bytes:
@@ -123,10 +110,8 @@ async def _read_image(source: dict[str, str]) -> bytes:
 
     if file_value.startswith("base64://"):
         payload = file_value[len("base64://"):]
-        if len(payload) > ((MAX_INPUT_BYTES + 2) // 3) * 4:
-            raise WatermarkError("图片超过 10MB，请使用较小的图片")
         try:
-            return _check_size(base64.b64decode(payload, validate=True))
+            return _check_nonempty(base64.b64decode(payload, validate=True))
         except binascii.Error as exc:
             raise WatermarkError("图片内容无效，请重新发送图片后再试") from exc
 
@@ -150,47 +135,80 @@ def _load_watermark() -> Image.Image:
         raise WatermarkError("水印素材暂时不可用，请联系管理员") from exc
 
 
+def _watermark_layer(size: tuple[int, int]) -> tuple[Image.Image, tuple[int, int]]:
+    watermark = _load_watermark()
+    width, height = size
+    short_side = min(size)
+    margin = max(1, round(short_side * 0.02))
+    available_width = max(1, width - 2 * margin)
+    available_height = max(1, height - 2 * margin)
+    scale = min(short_side * 0.16 / watermark.width,
+                available_width / watermark.width,
+                available_height / watermark.height)
+    wm_width = max(1, round(watermark.width * scale))
+    wm_height = max(1, round(watermark.height * scale))
+    layer = watermark.resize((wm_width, wm_height), Image.Resampling.LANCZOS)
+    position = (max(0, width - margin - wm_width), max(0, height - margin - wm_height))
+    return layer, position
+
+
+def _gif_palette_frame(frame: Image.Image) -> Image.Image:
+    """给透明色预留索引 255；GIF 只支持透明或不透明两种状态。"""
+    alpha = frame.getchannel("A")
+    result = frame.convert("RGB").quantize(colors=255, method=Image.Quantize.FASTOCTREE)
+    mask = alpha.point(lambda value: 255 if value < 128 else 0)
+    result.paste(255, mask=mask)
+    result.info["transparency"] = 255
+    return result
+
+
+def _apply_gif(image: Image.Image) -> bytes:
+    if image.n_frames > MAX_GIF_FRAMES:
+        raise WatermarkError(f"GIF 超过 {MAX_GIF_FRAMES} 帧，请使用更短的动图")
+    layer, position = _watermark_layer(image.size)
+    loop = image.info.get("loop")
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    for index in range(image.n_frames):
+        # Pillow seek 会处理局部帧、透明色和上一帧的 disposal。
+        image.seek(index)
+        frame = image.convert("RGBA")
+        frame.alpha_composite(layer, position)
+        frames.append(_gif_palette_frame(frame))
+        durations.append(int(image.info.get("duration", 0)))
+
+    options = {"format": "GIF", "save_all": True, "append_images": frames[1:],
+               "duration": durations, "disposal": 2, "optimize": False,
+               "background": 255, "transparency": 255}
+    if loop is not None:
+        options["loop"] = loop
+    buffer = BytesIO()
+    frames[0].save(buffer, **options)
+    return buffer.getvalue()
+
+
 def _apply_watermark(raw: bytes) -> bytes:
-    _check_size(raw)
+    _check_nonempty(raw)
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw)) as image:
-                if getattr(image, "is_animated", False):
-                    raise WatermarkError("暂不支持动图，请使用静态 JPEG、PNG 或 WebP 图片")
-                if image.format not in _FORMATS:
-                    raise WatermarkError("暂不支持这种图片格式，请使用静态 JPEG、PNG 或 WebP 图片")
-                if image.width * image.height > MAX_PIXELS:
-                    raise WatermarkError("图片像素过多，请使用不超过 1600 万像素的图片")
-                image.load()
-                oriented = ImageOps.exif_transpose(image)
-                keep_alpha = oriented.mode in ("RGBA", "LA") or "transparency" in oriented.info
-                result = oriented.convert("RGBA")
+        with Image.open(BytesIO(raw)) as image:
+            if image.format == "GIF":
+                return _apply_gif(image)
+            if getattr(image, "is_animated", False):
+                raise WatermarkError("暂不支持这种动图，请使用 GIF 动图")
+            if image.format not in _FORMATS:
+                raise WatermarkError("暂不支持这种图片格式，请使用 JPEG、PNG、WebP 或 GIF 图片")
+            image.load()
+            oriented = ImageOps.exif_transpose(image)
+            keep_alpha = oriented.mode in ("RGBA", "LA") or "transparency" in oriented.info
+            result = oriented.convert("RGBA")
 
-        watermark = _load_watermark()
-        width, height = result.size
-        short_side = min(width, height)
-        margin = max(1, round(short_side * 0.02))
-        available_width = max(1, width - 2 * margin)
-        available_height = max(1, height - 2 * margin)
-        scale = min(short_side * 0.16 / watermark.width,
-                    available_width / watermark.width,
-                    available_height / watermark.height)
-        wm_width = max(1, round(watermark.width * scale))
-        wm_height = max(1, round(watermark.height * scale))
-        layer = watermark.resize((wm_width, wm_height), Image.Resampling.LANCZOS)
-        position = (max(0, width - margin - wm_width), max(0, height - margin - wm_height))
+        layer, position = _watermark_layer(result.size)
         result.alpha_composite(layer, position)
-
         buffer = BytesIO()
         (result if keep_alpha else result.convert("RGB")).save(buffer, format="PNG")
-        output = buffer.getvalue()
-        if len(output) > MAX_OUTPUT_BYTES:
-            raise WatermarkError("处理后的图片超过 10MB，请使用较小的图片")
-        return output
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError,
-            Image.DecompressionBombWarning) as exc:
-        raise WatermarkError("图片无法解析，请重新发送静态 JPEG、PNG 或 WebP 图片") from exc
+        return buffer.getvalue()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise WatermarkError("图片无法解析，请重新发送 JPEG、PNG、WebP 或 GIF 图片") from exc
 
 
 @register
@@ -199,6 +217,7 @@ class FeatureDoubaoWatermark(Matcher):
     # 当前普通功能为 0～15；98～100 是复读/定义/智能路由的兜底顺序。
     priority = 16
     abstract = False
+    _gif_processing = asyncio.Semaphore(1)
 
     async def match(self, req: Request) -> Reply | None:
         command = _AT.sub("", _REPLY.sub("", req.msg)).strip()
@@ -222,7 +241,11 @@ class FeatureDoubaoWatermark(Matcher):
             if len(images) != 1:
                 raise WatermarkError("回复的消息里有多张图片，请回复只包含一张图片的消息")
             data = await _read_image(images[0])
-            output = await asyncio.to_thread(_apply_watermark, data)
+            if data.startswith((b"GIF87a", b"GIF89a")):
+                async with self._gif_processing:
+                    output = await asyncio.to_thread(_apply_watermark, data)
+            else:
+                output = await asyncio.to_thread(_apply_watermark, data)
             payload = base64.b64encode(output).decode("ascii")
             return Reply.same_conversation(req, f"[CQ:image,file=base64://{payload}]")
         except WatermarkError as exc:
