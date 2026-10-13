@@ -12,6 +12,8 @@ The supplied glyphs and spacing are preserved; no font is rasterized.
 Low-alpha black background residue is removed using a mask near the letters,
 and transparent margins are cropped. A subtle dark outline is then added.
 The prepared asset uses 70% of the source letter alpha and a 32% outline alpha.
-At runtime it is composited once at 16% of the image's short side,
-with right and bottom margins of 2% of the short side.
+At runtime it is composited once at 24% of the image's short side,
+with a minimum overall height of 20 pixels when it fits within the image.
+Right and bottom margins are 2% of the short side.
+GIF pixels with alpha below 32 become transparent; the faint outline is retained.
 The user-supplied asset is separate from the upstream reference PNG above.

@@ -142,7 +142,7 @@ def _watermark_layer(size: tuple[int, int]) -> tuple[Image.Image, tuple[int, int
     margin = max(1, round(short_side * 0.02))
     available_width = max(1, width - 2 * margin)
     available_height = max(1, height - 2 * margin)
-    scale = min(short_side * 0.16 / watermark.width,
+    scale = min(max(short_side * 0.24 / watermark.width, 20 / watermark.height),
                 available_width / watermark.width,
                 available_height / watermark.height)
     wm_width = max(1, round(watermark.width * scale))
@@ -156,7 +156,7 @@ def _gif_palette_frame(frame: Image.Image) -> Image.Image:
     """给透明色预留索引 255；GIF 只支持透明或不透明两种状态。"""
     alpha = frame.getchannel("A")
     result = frame.convert("RGB").quantize(colors=255, method=Image.Quantize.FASTOCTREE)
-    mask = alpha.point(lambda value: 255 if value < 128 else 0)
+    mask = alpha.point(lambda value: 255 if value < 32 else 0)
     result.paste(255, mask=mask)
     result.info["transparency"] = 255
     return result
