@@ -10,5 +10,3 @@ dashscope==1.27.4
 langchain-core==1.6.2
 langchain-deepseek==1.1.0
 Pillow==12.3.0
-ddgs==9.16.1
-trafilatura==2.3.1

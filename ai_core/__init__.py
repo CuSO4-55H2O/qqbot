@@ -10,9 +10,9 @@
     调优常量       config.py       检索与聚类的旋钮（单源）
     LLM 调用       llm.py          ChatDeepSeek 构建 + 账户接口 + 用量统计
                    chain.py        公开入口：改写 / RAG 回答 / 普通对话
-    agent 通路     agent.py        tool-calling 循环（`**` 群聊聚合 / `%%` 联网搜索）
+    agent 通路     agent.py        `**` 群聊工具循环 / `%%` 服务端联网入口
                    tools.py        工具实现、schema、dispatch、按请求的身份工具
-                   web_search.py   DDGS 搜索 + HTTP 网页正文提取
+                   web_search.py   DeepSeek 内置联网工具请求、用量及引用解析
     智能路由       router.py       自然语言 → 某个功能的单步判定
 
 单源约定：调优常量只在 config.py 一处；BM25 / score_message / _expand_cluster 等

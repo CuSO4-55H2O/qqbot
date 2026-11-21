@@ -17,7 +17,6 @@ import time as _time
 import chat_rag
 
 from ai_core.config import CANDIDATE_HOURS
-from ai_core.web_search import read_webpage as _read_webpage, search_web
 
 CONTEXT_LINES = 1        # 命中条上下各带几条
 MAX_CONTENT = 120        # 单条内容截断
@@ -180,62 +179,7 @@ TOOL_FUNCS = {
 _TOOL_ARGS = {
     "search_messages": ("query", "limit", "offset", "context"),
     "count_by": ("keyword",),
-    "web_search": ("query", "count", "engine"),
-    "read_webpage": ("url",),
 }
-
-
-# ── 联网搜索工具：只给 %% 的 agent，不进 TOOL_SCHEMAS ────────────────────────
-# 绝不能加进常驻的 TOOL_SCHEMAS：run_agent（**）绑的就是它，** 是"翻本群记录"，
-# 多出一个联网工具会改变那条路的语义。
-
-WEB_DEFAULT_COUNT = 4
-WEB_MAX_COUNT = 8
-
-
-async def web_search(group_id: int, query: str, count: int = WEB_DEFAULT_COUNT,
-                     engine: str = "duckduckgo", now: float | None = None, **_ignored) -> str:
-    """联网搜索。group_id 只为兼容 dispatch 的调用约定，这里用不到。"""
-    q = (query or "").strip()
-    if not q:
-        return "（未提供搜索词）"
-    try:
-        n = int(count)
-    except (TypeError, ValueError):
-        n = WEB_DEFAULT_COUNT
-    n = max(1, min(n, WEB_MAX_COUNT))
-
-    return await search_web(q, count=n, engine=engine)
-
-
-async def read_webpage(group_id: int, url: str, now: float | None = None, **_ignored) -> str:
-    return await _read_webpage(url)
-
-
-WEB_SCHEMAS: list[dict] = [
-    {"type": "function", "function": {
-        "name": "web_search",
-        "description": ("联网搜索公开网页，返回若干条结果的标题、摘要和来源链接。"
-                        "用于需要**当前/外部事实**的问题（新闻、时效数据、公开资料），"
-                        "群里聊过的内容不要用它，那是另一个工具的活。"
-                        "query 传**短而具体**的关键词（如\"DeepSeek 最新模型\"），不要传整句问句；"
-                        "结果不理想就换词或引擎；用 read_webpage 打开重要结果读取正文。"),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "搜索关键词，短而具体"},
-            "count": {"type": "integer",
-                      "description": f"返回几条结果（默认{WEB_DEFAULT_COUNT}，最大{WEB_MAX_COUNT}）"},
-            "engine": {"type": "string", "enum": ["duckduckgo", "brave", "google"],
-                       "description": "默认 duckduckgo，不可用时可换 brave 或 google"},
-        }, "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "read_webpage",
-        "description": "打开公开网页，返回最多6000字符正文和来源URL。用于核实搜索结果中的原文与日期。",
-        "parameters": {"type": "object", "properties": {
-            "url": {"type": "string", "description": "需要读取的公开网页完整URL"},
-        }, "required": ["url"]}}},
-]
-
-WEB_FUNCS = {"web_search": web_search, "read_webpage": read_webpage}
 
 
 def identity_tool(bot_nick: str | None, asker_nick: str | None) -> tuple[list[dict], dict]:
@@ -258,7 +202,7 @@ def identity_tool(bot_nick: str | None, asker_nick: str | None) -> tuple[list[di
 
 
 async def _run_tool(fn, group_id: int, args: dict, now):
-    """调用工具函数。群聊工具是同步的，联网工具是 async 的，两种都吃。"""
+    """调用工具函数，兼容同步与异步实现。"""
     result = fn(group_id, **(args or {}), now=now)
     return await result if inspect.isawaitable(result) else result
 
