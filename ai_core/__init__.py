@@ -12,7 +12,7 @@
                    chain.py        公开入口：改写 / RAG 回答 / 普通对话
     agent 通路     agent.py        tool-calling 循环（`**` 群聊聚合 / `%%` 联网搜索）
                    tools.py        工具实现、schema、dispatch、按请求的身份工具
-                   web_search.py   博查联网搜索（第三方 REST）
+                   web_search.py   DDGS 搜索 + HTTP 网页正文提取
     智能路由       router.py       自然语言 → 某个功能的单步判定
 
 单源约定：调优常量只在 config.py 一处；BM25 / score_message / _expand_cluster 等

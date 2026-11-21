@@ -170,7 +170,6 @@ AdminMap:dict[str,AdminCommandConfig]={
 
 DELIMITER='~'
 DEEPSEEK_API_KEY=os.environ.get('DEEPSEEK_API_KEY', '')
-BOCHA_API_KEY=os.environ.get('BOCHA_API_KEY', '')
 SUPERADMIN=int(os.environ.get('SUPER_ADMIN_QQ', 0))
 
 # 「暗锅题数」查询用的外部服务。可选项：没配就是这条指令不可用。

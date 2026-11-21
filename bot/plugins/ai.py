@@ -20,16 +20,14 @@ class FeatureDeepSeek(Matcher):
     async def match(self, req: Request) -> Reply | None:
         msg = req.msg
         if msg.startswith('%%') and len(msg) > 3:
-            # 联网搜索（agent 通路）：输入×1 / 输出×3，另按**实际搜索次数**加固定加权
-            # —— 博查按次收费，不折算的话这条路的账会严重偏低（搜索才是大头）
+            # 联网 agent：仅累计模型 token，输入×1 / 输出×3。
             user_content = msg[2:]
             allowed = await token_usage.check_quota(req.qq, req.admin, req.super_admin)
             if not allowed:
                 return Reply.same_conversation(req, '今日DeepSeek额度已用完，明天再来吧')
             text, usage = await agent.run_web_agent(user_content)
             await token_usage.add_usage(
-                req.qq, usage['in'], usage['out'], 1, 3, source='search', query=user_content,
-                bonus_weighted=token_usage.SEARCH_BONUS * usage.get('calls', 0))
+                req.qq, usage['in'], usage['out'], 1, 3, source='search', query=user_content)
             return Reply.same_conversation(req, text)
 
         if msg.startswith('%') and len(msg) > 2:

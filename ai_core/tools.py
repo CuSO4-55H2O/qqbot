@@ -17,7 +17,7 @@ import time as _time
 import chat_rag
 
 from ai_core.config import CANDIDATE_HOURS
-from ai_core.web_search import bocha_search
+from ai_core.web_search import read_webpage as _read_webpage, search_web
 
 CONTEXT_LINES = 1        # 命中条上下各带几条
 MAX_CONTENT = 120        # 单条内容截断
@@ -180,7 +180,8 @@ TOOL_FUNCS = {
 _TOOL_ARGS = {
     "search_messages": ("query", "limit", "offset", "context"),
     "count_by": ("keyword",),
-    "web_search": ("query", "count"),
+    "web_search": ("query", "count", "engine"),
+    "read_webpage": ("url",),
 }
 
 
@@ -193,7 +194,7 @@ WEB_MAX_COUNT = 8
 
 
 async def web_search(group_id: int, query: str, count: int = WEB_DEFAULT_COUNT,
-                     now: float | None = None, **_ignored) -> str:
+                     engine: str = "duckduckgo", now: float | None = None, **_ignored) -> str:
     """联网搜索。group_id 只为兼容 dispatch 的调用约定，这里用不到。"""
     q = (query or "").strip()
     if not q:
@@ -204,13 +205,11 @@ async def web_search(group_id: int, query: str, count: int = WEB_DEFAULT_COUNT,
         n = WEB_DEFAULT_COUNT
     n = max(1, min(n, WEB_MAX_COUNT))
 
-    text = await bocha_search(q, count=n)
-    if text:
-        return text
-    # bocha_search 把"没搜到"和"服务挂了"都吞成空串，这里只能给一句模糊的话；
-    # 关键是让模型知道**该换词或该收手**，而不是原地重试到烧完步数。
-    return ("（联网搜索没有返回任何内容——可能是这个词搜不到，也可能是搜索服务暂时不可用。"
-            "请换一个更常见的关键词再试一次；如果还是空的，就直接凭你已有的知识回答。）")
+    return await search_web(q, count=n, engine=engine)
+
+
+async def read_webpage(group_id: int, url: str, now: float | None = None, **_ignored) -> str:
+    return await _read_webpage(url)
 
 
 WEB_SCHEMAS: list[dict] = [
@@ -220,15 +219,23 @@ WEB_SCHEMAS: list[dict] = [
                         "用于需要**当前/外部事实**的问题（新闻、时效数据、公开资料），"
                         "群里聊过的内容不要用它，那是另一个工具的活。"
                         "query 传**短而具体**的关键词（如\"DeepSeek 最新模型\"），不要传整句问句；"
-                        "结果不理想就换更具体的词再搜，不要用同一句话反复搜。"),
+                        "结果不理想就换词或引擎；用 read_webpage 打开重要结果读取正文。"),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "搜索关键词，短而具体"},
             "count": {"type": "integer",
                       "description": f"返回几条结果（默认{WEB_DEFAULT_COUNT}，最大{WEB_MAX_COUNT}）"},
+            "engine": {"type": "string", "enum": ["duckduckgo", "brave", "google"],
+                       "description": "默认 duckduckgo，不可用时可换 brave 或 google"},
         }, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "read_webpage",
+        "description": "打开公开网页，返回最多6000字符正文和来源URL。用于核实搜索结果中的原文与日期。",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "需要读取的公开网页完整URL"},
+        }, "required": ["url"]}}},
 ]
 
-WEB_FUNCS = {"web_search": web_search}
+WEB_FUNCS = {"web_search": web_search, "read_webpage": read_webpage}
 
 
 def identity_tool(bot_nick: str | None, asker_nick: str | None) -> tuple[list[dict], dict]:

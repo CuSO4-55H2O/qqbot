@@ -23,7 +23,7 @@ from ai_core.llm import answer_content, build_chat, usage_of
 
 _REWRITE_TIMEOUT = 15
 _ANSWER_TIMEOUT = 30
-_CHAT_TIMEOUT = 20
+_CHAT_TIMEOUT = 120
 
 
 # ── 改写 prompt ──────────────────────────────────────────────────────────────
@@ -318,7 +318,7 @@ async def plain_dialogue(msg: str) -> tuple[str, dict]:
     messages = chat_messages(msg)
     try:
         # build_chat 也在 try 内：它构造时就校验凭据，缺 key 会直接抛 OpenAIError
-        chat = build_chat(extra_body={"enable_search": True})
+        chat = build_chat(request_timeout=_CHAT_TIMEOUT, extra_body={"enable_search": True})
         # 外层 wait_for 是硬闸：SDK 自己会重试（max_retries=2），不套这一层超时会被放大数倍
         resp = await asyncio.wait_for(chat.ainvoke(messages), timeout=_CHAT_TIMEOUT)
     except asyncio.TimeoutError:

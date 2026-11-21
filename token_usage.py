@@ -21,10 +21,6 @@ from constant import DBPath
 
 DB_ROUTE = DBPath.TOKEN_USAGE
 DAILY_LIMIT = 30000
-# 一次联网搜索折算成多少加权 token。博查是**按次**计费（资源包），不是按 token，
-# 所以只能折一个固定值进来。真实成本约 32000/次，这里定 3000 —— 这个数的作用是
-# **限流闸门**，不是成本回收（用户不付费，限额只为防滥用）。
-SEARCH_BONUS = 3000
 QUERY_MAX = 200          # query 入库截断长度（防长文撑库）
 
 # 后加的可选列：init_db 据此给旧库补列（列名与 DDL 均为常量，不来自外部输入）
@@ -114,17 +110,14 @@ async def check_quota(qq: int, admin, super_admin) -> bool:
 
 async def add_usage(qq: int, input_tokens: int, output_tokens: int,
                     in_weight: int, out_weight: int, *,
-                    source: str | None = None, query: str | None = None,
-                    bonus_weighted: int = 0):
+                    source: str | None = None, query: str | None = None):
     """记录一次调用的加权 token 消耗。
 
     source（功能名）与 query（原始问题）可选，只影响日志可读性，不参与限额判断。
 
-    bonus_weighted 是**不按 token 计的固定加权**（目前只有联网搜索：博查按次收费，
-    一次折 SEARCH_BONUS 个加权 token）。单列一个参数是为了不污染 in/out 两列 ——
-    那两个数要如实反映 token 用量，塞进去的话日志里就会显示"输入 3000 token"这种假数。
+    HTTP 搜索没有第三方按次加权，所有通路只累计模型实际 token。
     """
-    weighted = input_tokens * in_weight + output_tokens * out_weight + bonus_weighted
+    weighted = input_tokens * in_weight + output_tokens * out_weight
     if weighted > 0:
         await asyncio.to_thread(_record_sync, qq, weighted, source, query,
                                 input_tokens, output_tokens)

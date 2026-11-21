@@ -1,7 +1,7 @@
 """LLM 侧：ChatDeepSeek 访问 + 用量统计。
 
 - 模型调用走官方 partner 包 langchain-deepseek 的 ChatDeepSeek，不手写 AsyncOpenAI SDK。
-- 账户接口（余额）是直连 REST，与 langchain 无关，和 `web_search.bocha_search` 同类。
+- 账户接口（余额）是直连 REST，与 langchain 无关。
 - 用量统计优先用服务端 `usage_metadata`，服务端不给时才按本次发出的消息本地估算。
 
 改写响应的解析不在这里 —— 它唯一的调用者是 `chain.rewrite_query`，跟它同文件。
