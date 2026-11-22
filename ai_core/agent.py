@@ -9,7 +9,7 @@
 群聊聚合的关键设计（`_tool_loop`）：
 - 循环：LLM 调工具 → 本地执行 → 结果回喂 → 再决定，直到不再调工具或触到护栏。
 - **鼓励一轮并发多查**（成本最大杠杆：4 次搜索塞进 1 轮，输入累计约减半）。
-- 护栏：MAX_STEPS、工具 token 预算、工具调用次数上限、超时；工具异常不抛出；空结果如实回给模型。
+- 护栏：交互轮数、已报告的累计输入用量、识图次数和整轮超时。
 - 风格沿用已调好的方向（犀利/不叠甲/纯文本），system 内精简重述。
 """
 
@@ -21,14 +21,16 @@ from datetime import datetime
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from ai_core import tools
-from ai_core.llm import build_chat, count_text, usage_of
+from ai_core.llm import build_chat, usage_of
 from ai_core.message_reader import MessageReader
 from ai_core.web_search import search_answer
 
 MAX_STEPS = 6
 AGENT_TIMEOUT = 180
-TOOL_TOKEN_BUDGET = 6000     # 工具结果累计超过此值就停止检索、直接收尾（配额护栏）
+INPUT_TOKEN_LIMIT = 20_000   # 累计输入超过此值，停止检索并转入终答
+IMAGE_CALL_LIMIT = 3
 _TOOL_CAP_NOTE = "（已达本次工具调用次数上限，不能再调用工具）"
+_INPUT_CAP_NOTE = "（本轮累计输入已超过上限，跳过此工具，请根据已有结果终答）"
 
 AGENT_SYSTEM = (
     "你是QQ群聊记录问答助手。你可以调用工具翻查本群历史消息来回答问题"
@@ -52,7 +54,8 @@ AGENT_SYSTEM = (
     "9. 问身份（你是谁、我是谁）用 whoami。问你先前说过什么，用 search_messages 的 from_bot=true。"
     "标有（机器人）的发言是你此前的发言；核实群友说过什么，去找群友原话，不能以你的旧总结作证。\n"
     "10. 找图片或转发时可按 kind、发送者、时间定位，不必有关键词。先用 read_message 取得附件 path 或回复对象。"
-    "按需调用 read_forward 或 inspect_image。QQ 卡片预览很可能只显示开头几条，"
+    f"按需调用 read_forward 或 inspect_image。每轮最多尝试识图 {IMAGE_CALL_LIMIT} 次，失败也算一次。"
+    "QQ 卡片预览很可能只显示开头几条，"
     "后续发言者和关键信息可能不在预览里。根据问题需要展开或翻页，留意实际读到的节点范围。"
     "不要把预览或某一页当作全部内容。转发者与内部发言者要分别归属。\n"
     "11. 图片无法读取时，用一句话说明工具给出的实际失败阶段和原因。"
@@ -79,7 +82,7 @@ WEB_SYSTEM = (
 
 
 async def _tool_loop(chat, msgs: list, call_tool, *, max_steps: int, fallback: str,
-                     timeout: int, token_budget: int | None = None,
+                     timeout: int, input_token_limit: int = INPUT_TOKEN_LIMIT,
                      max_calls: int | None = None,
                      usage: dict | None = None,
                      final_hint: str = "检索预算已用完，根据以上结果直接给出最终回答，不要再调用工具。"
@@ -92,13 +95,11 @@ async def _tool_loop(chat, msgs: list, call_tool, *, max_steps: int, fallback: s
     if usage is None:
         usage = {"in": 0, "out": 0, "steps": 0, "calls": 0}
     try:
-        tool_tokens = 0
-        capped = False
         for step in range(max_steps):
             usage["steps"] = step + 1
             resp = await chat.ainvoke(msgs)
             msgs.append(resp)
-            u = usage_of(resp, sent=msgs[:-1])   # 服务端精确用量，缺省则按本轮发送量估算
+            u = usage_of(resp, estimate_missing=False)
             usage["in"] += u["in"]
             usage["out"] += u["out"]
 
@@ -109,26 +110,25 @@ async def _tool_loop(chat, msgs: list, call_tool, *, max_steps: int, fallback: s
 
             for call in calls:
                 cid = call.get("id", "")
-                if max_calls is not None and usage["calls"] >= max_calls:
-                    # 被次数上限截断的那几个也必须回一条 ToolMessage：assistant 的每个
-                    # tool_call 都要有对应回复，否则下一轮请求会被 API 直接拒掉
-                    msgs.append(ToolMessage(content=_TOOL_CAP_NOTE, tool_call_id=cid))
-                    capped = True
-                    continue
-                result = await call_tool(call.get("name", ""), call.get("args") or {})
-                usage["calls"] += 1
-                tool_tokens += count_text(result)
+                if usage["in"] > input_token_limit:
+                    result = _INPUT_CAP_NOTE
+                elif max_calls is not None and usage["calls"] >= max_calls:
+                    result = _TOOL_CAP_NOTE
+                else:
+                    result = await call_tool(call.get("name", ""), call.get("args") or {})
+                    usage["calls"] += 1
+                # 每个 tool_call 都要有对应回复，包括因上限跳过的调用。
                 msgs.append(ToolMessage(content=result, tool_call_id=cid))
 
-            if capped or (max_calls is not None and usage["calls"] >= max_calls) \
-                    or (token_budget is not None and tool_tokens >= token_budget):
+            if (usage["in"] > input_token_limit
+                    or (max_calls is not None and usage["calls"] >= max_calls)):
                 break
             # 步数用尽也会落到这儿 —— 三种情况都补一轮终答
 
         msgs.append(HumanMessage(content=final_hint))
         final = await build_chat(request_timeout=timeout).ainvoke(msgs)
         text = (getattr(final, "content", "") or "").strip()
-        u = usage_of(final, sent=msgs)
+        u = usage_of(final, estimate_missing=False)
         usage["in"] += u["in"]
         usage["out"] += u["out"]
         return (text or fallback), usage
@@ -144,7 +144,7 @@ async def run_agent(group_id: int, query: str, *,
 
     `bot`/`asker` 是提问者与本机器人的昵称，用来按请求生成 whoami 工具（见 tools.identity_tool）
     —— 身份不写进 system prompt，由工具给出。
-    `in`/`out` 取服务端返回的精确用量；服务端未返回时退回本地分词估算。
+    `in`/`out` 累计主模型和识图接口实际报告的用量。
     """
     usage = {"in": 0, "out": 0, "steps": 0, "calls": 0}
     try:
@@ -159,15 +159,21 @@ async def run_agent(group_id: int, query: str, *,
                   HumanMessage(content=query)]
     reader = MessageReader(group_id, query, usage)
     extra_funcs.update(read_forward=reader.read_forward, inspect_image=reader.inspect_image)
+    image_calls = 0
 
     async def call_tool(name: str, args: dict) -> str:
+        nonlocal image_calls
+        if name == "inspect_image":
+            if image_calls >= IMAGE_CALL_LIMIT:
+                return f"本轮识图次数已用完（最多 {IMAGE_CALL_LIMIT} 次）。请根据已有结果或文字线索继续。"
+            image_calls += 1
         return await tools.dispatch(group_id, name, args, now=now, extra=extra_funcs)
 
     try:
         async with asyncio.timeout(AGENT_TIMEOUT):
             return await _tool_loop(chat, msgs, call_tool, max_steps=max_steps,
                                     fallback="没有找到相关聊天记录", usage=usage,
-                                    token_budget=TOOL_TOKEN_BUDGET, timeout=AGENT_TIMEOUT)
+                                    timeout=AGENT_TIMEOUT)
     except TimeoutError:
         return "群聊检索超时了，试着缩小时间或消息范围。", usage
 

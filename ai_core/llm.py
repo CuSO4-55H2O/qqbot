@@ -39,7 +39,7 @@ def build_chat(*, request_timeout: float | None = None, model: str = "deepseek-f
 
 async def describe_chat_image(image: bytes, mime: str, question: str) -> tuple[str, dict]:
     data_url = f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
-    chat = build_chat(request_timeout=25, max_retries=0, max_tokens=1000,
+    chat = build_chat(request_timeout=25, max_retries=0, max_tokens=2000,
                       reasoning_effort="low")
     response = await chat.ainvoke([
         ("system", "描述聊天图片中与问题有关的可见内容，尽量读出相关文字。"
@@ -49,7 +49,7 @@ async def describe_chat_image(image: bytes, mime: str, question: str) -> tuple[s
             {"type": "image_url", "image_url": {"url": data_url}},
         ]),
     ])
-    return answer_content(response).strip(), usage_of(response)
+    return answer_content(response).strip(), usage_of(response, estimate_missing=False)
 
 
 # ── 账户接口（直连 REST）────────────────────────────────────────────────────
@@ -96,12 +96,12 @@ def count_messages(messages) -> int:
     return total
 
 
-def usage_of(resp, sent=None) -> dict:
+def usage_of(resp, sent=None, *, estimate_missing: bool = True) -> dict:
     """单次调用的用量 {"in", "out"}。
 
     优先用服务端返回的 usage_metadata —— 它已含 chat 模板、系统提示、工具 schema
-    和 tool_calls 载荷，不用本地再算一遍。服务端没给（或全 0）时，才退回对
-    `sent`（本次实际发出的消息/文本）做本地估算。
+    和 tool_calls 载荷，不用本地再算一遍。允许估算时，服务端没给（或全 0）
+    才退回对 `sent`（本次实际发出的消息/文本）做本地估算。
     """
     um = getattr(resp, "usage_metadata", None) or {}
     try:
@@ -109,7 +109,7 @@ def usage_of(resp, sent=None) -> dict:
         pout = int(um.get("output_tokens") or 0)
     except (TypeError, ValueError):
         pin = pout = 0
-    if not (pin or pout):
+    if estimate_missing and not (pin or pout):
         pin = count_messages(sent) if sent is not None else 0
         pout = count_text(answer_content(resp))
     return {"in": pin, "out": pout}
