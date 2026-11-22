@@ -2,7 +2,7 @@
 
 权重（用户确认）：
 - 所有功能（%% 联网搜索、% 普通对话、* 单点 RAG 的改写与回答、** 聚合 agent）：输入 ×1、输出 ×3
-限额：每用户近 24 小时累计加权 token >= DAILY_LIMIT 拒绝调用；管理员/超级管理员豁免。
+限额：每用户北京时间当天累计加权 token >= DAILY_LIMIT 拒绝调用；管理员/超级管理员豁免。
 token 统计用 deepseek_v4_tokenizer 的 tokenizer.json（tokenizers 库直接加载）。
 
 记录内容（每行 = 一次成功调用，也是调用日志）：
@@ -15,12 +15,14 @@ import asyncio
 import os
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from tokenizers import Tokenizer
 
 from constant import DBPath
 
 DB_ROUTE = DBPath.TOKEN_USAGE
-DAILY_LIMIT = 30000
+DAILY_LIMIT = 40_000
+BEIJING_TIMEZONE = timezone(timedelta(hours=8))
 QUERY_MAX = 200          # query 入库截断长度（防长文撑库）
 
 # 后加的可选列：init_db 据此给旧库补列（列名与 DDL 均为常量，不来自外部输入）
@@ -84,7 +86,7 @@ def init_db():
 def _usage_sync(qq: int, since: float) -> int:
     with _connect() as conn:
         row = conn.execute(
-            'SELECT COALESCE(SUM(weighted_token), 0) FROM token_usage WHERE qq=? AND time>?',
+            'SELECT COALESCE(SUM(weighted_token), 0) FROM token_usage WHERE qq=? AND time>=?',
             (qq, since)).fetchone()
         return int(row[0])
 
@@ -104,7 +106,8 @@ async def check_quota(qq: int, admin, super_admin) -> bool:
     """是否允许调用。达到限额返回 False；管理员/超级管理员永远 True。"""
     if qq in admin or qq == super_admin:
         return True
-    used = await asyncio.to_thread(_usage_sync, qq, time.time() - 86400)
+    midnight = datetime.now(BEIJING_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    used = await asyncio.to_thread(_usage_sync, qq, midnight.timestamp())
     return used < DAILY_LIMIT
 
 
