@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 from contextlib import closing
 from datetime import datetime
 import json
 from urllib.parse import urlsplit
 
 import httpx
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 import chat_rag
 import helper_fun
@@ -19,12 +21,30 @@ from ai_core.llm import describe_chat_image
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_PATH = 9
 PAGE_CHARS = 1200
+FORWARD_PAGE_LIMIT = 10
+FORWARD_PAGE_CHARS = 3600
+FORWARD_PREVIEW_CHARS = 320
 _IMAGE_SLOT = asyncio.Lock()
 _QQ_IMAGE_DOMAINS = ("qq.com", "qq.com.cn", "qpic.cn")
 
 
 class ResourceUnavailable(ValueError):
     """附件不可用时，工具返回可供模型继续检索的线索。"""
+
+
+def _failure_reason(exc: Exception) -> str:
+    """保留诊断所需的阶段和错误码，不回显带鉴权信息的请求。"""
+    if isinstance(exc, (ResourceUnavailable, helper_fun.NapCatMessageError)):
+        return str(exc)
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, APITimeoutError)):
+        return "超时"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"返回 HTTP {exc.response.status_code}"
+    if isinstance(exc, APIStatusError):
+        return f"返回 HTTP {exc.status_code}"
+    if isinstance(exc, (httpx.RequestError, APIConnectionError)):
+        return "连接失败"
+    return f"异常（{type(exc).__name__}）"
 
 
 def _card_ref(value: str) -> str | None:
@@ -55,8 +75,14 @@ def _attachments(content: str | list) -> list[tuple[str, dict]]:
 
 
 def attachment_refs(content: str | list, prefix: tuple = ()) -> str:
-    return "、".join(f"{'图片' if kind == 'image' else '合并转发'} path={list((*prefix, i))}"
-                    for i, (kind, _) in enumerate(_attachments(content), 1))
+    refs = []
+    for i, (kind, _) in enumerate(_attachments(content), 1):
+        path = list((*prefix, i))
+        if kind == "image":
+            refs.append(f"图片 path={path}")
+        else:
+            refs.append(f"合并转发 path={path}（当前只看到卡片预览或占位，内部还未展开）")
+    return "、".join(refs)
 
 
 def _node_parts(node: dict) -> str | list:
@@ -112,27 +138,41 @@ async def _fetch_image(attrs: dict) -> bytes:
         encoded = value.removeprefix("base64://")
         if len(encoded) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
             raise ResourceUnavailable("图片超过本轮读取大小")
-        image = base64.b64decode(encoded, validate=True)
+        try:
+            image = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ResourceUnavailable("QQ 提供的图片数据无法解码") from exc
         if len(image) > MAX_IMAGE_BYTES:
             raise ResourceUnavailable("图片超过本轮读取大小")
         return image
 
     url = attrs.get("url") or ""
-    parsed = urlsplit(url)
-    host = parsed.hostname or ""
-    if (parsed.scheme not in ("http", "https") or parsed.username or parsed.password
-            or parsed.port not in (None, 80, 443)
-            or not any(host == suffix or host.endswith("." + suffix)
-                       for suffix in _QQ_IMAGE_DOMAINS)):
-        raise ResourceUnavailable("缺少可读取的 QQ 图片地址")
+    if not url:
+        raise ResourceUnavailable("消息没有提供图片地址")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        allowed = (parsed.scheme in ("http", "https") and not parsed.username and not parsed.password
+                   and parsed.port in (None, 80, 443)
+                   and any(host == suffix or host.endswith("." + suffix)
+                           for suffix in _QQ_IMAGE_DOMAINS))
+    except (ValueError, TypeError) as exc:
+        raise ResourceUnavailable("图片地址格式无效") from exc
+    if not allowed:
+        raise ResourceUnavailable("图片地址不是支持的 QQ 图片链接")
     data = bytearray()
-    async with httpx.AsyncClient(timeout=8) as client:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes(64 * 1024):
-                if len(data) + len(chunk) > MAX_IMAGE_BYTES:
-                    raise ResourceUnavailable("图片超过本轮读取大小")
-                data.extend(chunk)
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes(64 * 1024):
+                    if len(data) + len(chunk) > MAX_IMAGE_BYTES:
+                        raise ResourceUnavailable("QQ 图片超过本轮读取大小")
+                    data.extend(chunk)
+    except httpx.HTTPError as exc:
+        raise ResourceUnavailable(f"QQ 图片下载{_failure_reason(exc)}") from exc
+    if not data:
+        raise ResourceUnavailable("QQ 图片下载返回空文件")
     return bytes(data)
 
 
@@ -149,14 +189,21 @@ class MessageReader:
             return conn.execute("SELECT * FROM chat_history WHERE group_id=? AND id=?",
                                 (self.group_id, record_id)).fetchone()
 
-    async def _live_parts(self, row) -> str | list:
+    async def _live_parts(self, row, *, strict=False) -> str | list:
         if not row["message_id"]:
+            if strict:
+                raise ResourceUnavailable("本地记录没有 QQ 消息 ID")
             return ""
-        live = await helper_fun.get_message(row["message_id"], timeout=8)
+        live = await helper_fun.get_message(row["message_id"], timeout=8, strict=strict)
         if (not isinstance(live, dict) or str(live.get("group_id")) != str(self.group_id)
                 or str(live.get("message_id")) != str(row["message_id"])):
+            if strict:
+                raise ResourceUnavailable("未返回匹配的本群原消息")
             return ""
-        return _node_parts(live)
+        parts = _node_parts(live)
+        if strict and not parts:
+            raise ResourceUnavailable("原消息中没有可读取的内容")
+        return parts
 
     async def _nodes(self, attrs: dict) -> list:
         if isinstance(attrs.get("content"), list) and attrs["content"]:
@@ -212,13 +259,40 @@ class MessageReader:
                 raise ResourceUnavailable("附件类型不匹配")
             return await read(attrs)
 
+    async def _image_bytes(self, row, path: tuple[int, ...]) -> bytes:
+        async def image_attrs(content):
+            kind, attrs = await self._resolve(content, path)
+            if kind != "image":
+                raise ResourceUnavailable("附件路径没有指向图片")
+            return attrs
+
+        saved = None
+        try:
+            saved = await image_attrs(row["raw_content"] or "")
+            return await _fetch_image(saved)
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            first = _failure_reason(exc)
+
+        try:
+            live = await image_attrs(await self._live_parts(row, strict=True))
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise ResourceUnavailable(f"{first}；NapCat 回读原消息：{_failure_reason(exc)}") from exc
+
+        if saved is not None and all(live.get(key) == saved.get(key) for key in ("url", "file")):
+            raise ResourceUnavailable(f"{first}；NapCat 回读后没有返回新的图片地址")
+        try:
+            return await _fetch_image(live)
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise ResourceUnavailable(f"{first}；NapCat 回读后：{_failure_reason(exc)}") from exc
+
     @staticmethod
-    def _unavailable(record_id: int, resource: str) -> str:
-        return (f"状态：unavailable。记录 #{record_id} 的{resource}当前无法读取。"
+    def _unavailable(record_id: int, resource: str, reason: str = "") -> str:
+        detail = f"失败原因：{reason}。" if reason else ""
+        return (f"状态：unavailable。记录 #{record_id} 的{resource}当前无法读取。{detail}"
                 "请查该记录的前后文、回复对象或群友回应，不要猜测资源内容。")
 
     async def read_forward(self, group_id: int, record_id: int, path: list[int], *,
-                           offset: int = 0, limit: int = 5, node: int | None = None,
+                           offset: int = 0, limit: int = FORWARD_PAGE_LIMIT, node: int | None = None,
                            char_offset: int = 0, now=None) -> str:
         try:
             path = self._path(path)
@@ -230,52 +304,71 @@ class MessageReader:
             return self._unavailable(record_id, "合并转发")
 
         author = row["name"] + ("（机器人）" if row["is_bot"] else "")
-        lines = [f"外层转发者：{author}，记录 #{record_id}，内部节点共 {len(nodes)} 条"]
+        heading = f"外层转发者：{author}，记录 #{record_id}，内部节点共 {len(nodes)} 条"
         if node is not None:
             if not 1 <= node <= len(nodes):
-                return f"{lines[0]}，节点编号超出范围"
+                return f"{heading}，节点编号超出范围"
             start, end = node - 1, node
         else:
             start = max(0, offset)
-            end = min(len(nodes), start + max(1, min(limit, 10)))
-        chars = PAGE_CHARS if node is not None else 320
+            if start >= len(nodes):
+                return f"{heading}，offset={start} 超出范围"
+            end = min(len(nodes), start + max(1, min(limit, FORWARD_PAGE_LIMIT)))
+        chars = PAGE_CHARS if node is not None else FORWARD_PREVIEW_CHARS
         cursor = max(0, char_offset) if node is not None else 0
+        lines = []
+        remaining = FORWARD_PAGE_CHARS
         for i in range(start, end):
             item = nodes[i]
             if not isinstance(item, dict):
-                lines.append(f"节点 {i + 1}：无法读取")
-                continue
-            content = _node_text(item)
-            refs = attachment_refs(_node_parts(item), (*path, i + 1))
-            suffix = f"；char_offset={cursor + chars} 可继续读取" if (
-                node is not None and len(content) > cursor + chars) else ""
-            lines.append(f"节点 {i + 1} {_node_author(item)}：{content[cursor:cursor + chars]}"
-                         + (f"｜{refs}" if refs else "") + suffix)
-        if node is None and end < len(nodes):
-            lines.append(f"下一页 offset={end}；读取某条节点的全文可指定 node。")
-        return "\n".join(lines)
+                line = f"节点 {i + 1}：无法读取"
+            else:
+                content = _node_text(item)
+                refs = attachment_refs(_node_parts(item), (*path, i + 1))
+                line = f"节点 {i + 1} {_node_author(item)}：{content[cursor:cursor + chars]}"
+                if len(content) > cursor + chars:
+                    line += (f"（char_offset={cursor + chars} 可继续读取）" if node is not None
+                             else "（正文已截取，可指定 node 读全文）")
+                if refs:
+                    line += f"｜{refs}"
+            if node is None and lines and len(line) > remaining:
+                break
+            lines.append(line)
+            remaining -= len(line) + 1
+        end = start + len(lines)
+        coverage = f"已展开第 {start + 1}–{end} 条，共 {len(nodes)} 条"
+        if start == 0 and end == len(nodes):
+            coverage += "（本页包含全部节点）"
+        elif node is None and end < len(nodes):
+            lines.append(f"下一页 offset={end}")
+        return "\n".join([heading, coverage, *lines])
 
     async def inspect_image(self, group_id: int, record_id: int, path: list[int], now=None) -> str:
         try:
             path = self._path(path)
-        except ResourceUnavailable:
-            return self._unavailable(record_id, "图片")
+        except ResourceUnavailable as exc:
+            return self._unavailable(record_id, "图片", str(exc))
         key = (record_id, path)
         if key in self._images:
             return self._images[key]
-        text = self._unavailable(record_id, "图片")
+        stage = "查找图片记录"
         try:
             row = await asyncio.to_thread(self._get_record, record_id)
-            if row is not None:
-                async with _IMAGE_SLOT:
-                    image = await self._use_attachment(row, path, "image", _fetch_image)
-                    result, usage = await describe_chat_image(image, _image_mime(image), self.question)
-                self.usage["in"] += usage["in"]
-                self.usage["out"] += usage["out"]
-                if result:
-                    text = f"记录 #{record_id} 的图片观察：{result}"
-        except Exception:
-            # 下载失败和识图接口失败都留下可继续检索的线索。
-            pass
+            if row is None:
+                raise ResourceUnavailable("本群没有这条记录")
+            stage = "取图"
+            async with _IMAGE_SLOT:
+                image = await self._image_bytes(row, path)
+                stage = "检查图片格式"
+                mime = _image_mime(image)
+                stage = "DeepSeek 识图请求"
+                result, usage = await describe_chat_image(image, mime, self.question)
+            self.usage["in"] += usage["in"]
+            self.usage["out"] += usage["out"]
+            if not result:
+                raise ResourceUnavailable("未返回识图结果")
+            text = f"记录 #{record_id} 的图片观察：{result}"
+        except Exception as exc:
+            text = self._unavailable(record_id, "图片", f"{stage}：{_failure_reason(exc)}")
         self._images[key] = text
         return text

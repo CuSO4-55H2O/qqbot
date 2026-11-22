@@ -30,14 +30,31 @@ async def coin():
     return bank
 
 
-async def get_message(id, *, timeout=None):
+class NapCatMessageError(ValueError):
+    """NapCat 未返回可用于读取附件的原消息。"""
+
+
+async def get_message(id, *, timeout=None, strict=False):
     client = await get_client()
     payload = json.dumps({
         "message_id": id
     })
     kwargs = {"timeout": timeout} if timeout is not None else {}
     response = await client.post(f"{base_url}/get_msg", data=payload, **kwargs)
-    return response.json()['data']
+    if not strict:
+        return response.json()['data']
+
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise NapCatMessageError("返回格式异常")
+    code = result.get("retcode")
+    if type(code) is int and code != 0:
+        raise NapCatMessageError(f"返回错误码 {code}")
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise NapCatMessageError("未返回原消息")
+    return data
 
 
 async def get_forward_messages(forward_id: str) -> list | None:
