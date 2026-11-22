@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from urllib.parse import urldefrag
 
 import httpx
@@ -15,6 +16,11 @@ def _answer_with_sources(message: dict) -> str:
     text = (message.get("content") or "").strip()
     if not text:
         return "联网接口未返回有效回答，请稍后重试"
+
+    # 联网回答仍可能带 Markdown；只去掉成对加粗和链接语法，保留文字及网址。
+    text = re.sub(r"(?<![A-Za-z0-9_*])\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)", r"\1", text)
+    text = re.sub(r"\[([^\]\n]+)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)\)",
+                  r"\1：\2", text)
 
     # QQ 不会渲染接口的 annotations，补成可直接打开的来源链接。
     sources = []
