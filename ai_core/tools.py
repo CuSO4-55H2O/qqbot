@@ -10,6 +10,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import closing
+from datetime import datetime
 import inspect
 import re
 import time as _time
@@ -17,9 +20,9 @@ import time as _time
 import chat_rag
 
 from ai_core.config import CANDIDATE_HOURS
+from ai_core.message_reader import PAGE_CHARS, attachment_refs
 
 CONTEXT_LINES = 1        # 命中条上下各带几条
-MAX_CONTENT = 120        # 单条内容截断
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 20           # 聚合扫描靠"多轮换词"，不靠单次返回多；上限压小以控 token
 
@@ -30,156 +33,225 @@ def _split_terms(query: str) -> list[str]:
     return [p for p in parts if p]
 
 
-def _fetch_msgs(group_id: int, now: float | None = None) -> list[dict]:
-    """取该群候选窗（id 升序）。与单点检索同一取数口径。"""
-    ts = now if now is not None else _time.time()
-    cutoff = ts - CANDIDATE_HOURS * 3600
-    conn = chat_rag._connect()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM chat_history WHERE group_id=? AND time>? ORDER BY id",
-            (group_id, cutoff),
-        ).fetchall()
-    finally:
-        conn.close()
-    msgs = [dict(r) for r in rows]
-    # 改过名的人，展示统一用最新昵称（库里存的仍是当时的昵称）
-    current = chat_rag._identity_sync(group_id)[0]
-    if current:
-        for m in msgs:
-            m["name"] = current.get(int(m["uin"]), m["name"])
-    return msgs
+_PREVIEW_FIELDS = (
+    "id, uin, name, time, is_bot, substr(content, 1, 120) AS preview, "
+    "instr(raw_content, '[CQ:image') > 0 AS has_image, "
+    "(instr(raw_content, '[CQ:forward') > 0 OR "
+    "instr(raw_content, 'com.tencent.multimsg') > 0) AS has_forward"
+)
+_MEDIA_FILTERS = {
+    "image": "instr(raw_content, '[CQ:image') > 0",
+    "forward": "(instr(raw_content, '[CQ:forward') > 0 OR "
+               "instr(raw_content, 'com.tencent.multimsg') > 0)",
+    "face": "instr(raw_content, '[CQ:face') > 0",
+}
 
 
-def _line(msg: dict, hit: bool) -> str:
+def _connect():
+    return closing(chat_rag._connect())
+
+
+def _author(row, names: dict) -> str:
+    name = names.get(row["uin"], row["name"])
+    return f"{name}（机器人）" if row["is_bot"] else name
+
+
+def _line(row, hit: bool, names: dict) -> str:
     mark = "●" if hit else " "
-    t = _time.strftime("%m-%d %H:%M", _time.localtime(msg["time"]))
-    content = (msg["content"] or "")[:MAX_CONTENT]
-    return f"{mark} #{msg['id']} {t} {msg['name']}: {content}"
+    stamp = _time.strftime("%m-%d %H:%M", _time.localtime(row["time"]))
+    text = " ".join((row["preview"] or "").splitlines())
+    kinds = [label for label, key in (("图片", "has_image"), ("合并转发", "has_forward"))
+             if row[key]]
+    suffix = f"（有{'、'.join(kinds)}，用 read_message 查附件入口）" if kinds else ""
+    return f"{mark} #{row['id']} {stamp} {_author(row, names)}: {text}{suffix}"
 
 
-def search_messages(group_id: int, query: str, limit: int = DEFAULT_LIMIT,
+def _nearby(conn, group_id: int, row, count: int) -> list:
+    if not count:
+        return [row]
+    args = (group_id, row["time"], row["id"], count)
+    before = conn.execute(
+        f"SELECT {_PREVIEW_FIELDS} FROM chat_history WHERE group_id=? AND (time, id) < (?, ?) "
+        "ORDER BY time DESC, id DESC LIMIT ?", args).fetchall()
+    after = conn.execute(
+        f"SELECT {_PREVIEW_FIELDS} FROM chat_history WHERE group_id=? AND (time, id) > (?, ?) "
+        "ORDER BY time, id LIMIT ?", args).fetchall()
+    return [*reversed(before), row, *after]
+
+
+def _time_bound(date_text: str) -> float:
+    return datetime.fromisoformat(date_text).timestamp()
+
+
+def search_messages(group_id: int, query: str = "", limit: int = DEFAULT_LIMIT,
                     offset: int = 0, context: int = CONTEXT_LINES,
-                    now: float | None = None) -> str:
-    """按关键词 OR 扫描该群消息，返回命中条（含少量上下文）。"""
+                    now: float | None = None, *, sender: str | None = None,
+                    start: str | None = None, end: str | None = None,
+                    kind: str | None = None, from_bot: bool | None = None) -> str:
+    """搜索完整正文，数据库只把本页的摘要和邻居交给模型。"""
     terms = _split_terms(query)
-    if not terms:
-        return "（未提供关键词）"
-
-    msgs = _fetch_msgs(group_id, now)
-    if not msgs:
-        return "该群没有聊天记录。"
-
-    hits = [i for i, m in enumerate(msgs) if any(t in (m["content"] or "") for t in terms)]
-    total = len(hits)
-    if total == 0:
-        return (f"total=0（关键词 {terms} 无任何命中）。"
-                f"请换更短或更常见的词再试。")
-
+    if not (terms or sender or kind or start or end or from_bot is not None):
+        return "（请提供关键词，或按发送者、时间、类型筛选）"
+    ts = now if now is not None else _time.time()
+    conditions = ["group_id=?", "time>=?"]
+    try:
+        args = [group_id, _time_bound(start) if start else ts - CANDIDATE_HOURS * 3600]
+        if end:
+            conditions.append("time<?")
+            args.append(_time_bound(end))
+    except ValueError:
+        return "（时间格式用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS）"
+    if terms:
+        conditions.append("(" + " OR ".join("instr(content, ?) > 0" for _ in terms) + ")")
+        args.extend(terms)
+    if sender:
+        conditions.append("(name=? OR uin IN "
+                          "(SELECT uin FROM user_identity WHERE group_id=? AND alias=?))")
+        args.extend((sender, group_id, sender))
+    if kind:
+        if kind not in _MEDIA_FILTERS:
+            return "（类型可用 image、forward、face）"
+        conditions.append(_MEDIA_FILTERS[kind])
+    if from_bot is not None:
+        conditions.append("is_bot=?")
+        args.append(int(from_bot))
+    where = " AND ".join(conditions)
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
-    # 命中按时间【倒序】分页：这类问题（谁在哪/谁最近提过）多数问当前状态，
-    # 最新证据最相关；offset 语义 = 往更早的方向翻第 N 批。
-    page_desc = hits[::-1][offset: offset + limit]
-    if not page_desc:
-        return f"total={total}，但 offset={offset} 已超出范围。"
-    page = sorted(page_desc)          # 页内仍按时间升序展示、便于顺读
-
     ctx = max(0, min(int(context if context is not None else CONTEXT_LINES), 3))
-    # 命中 + 上下文的行区间，合并重叠
-    spans: list[list[int]] = []
-    for h in page:
-        lo, hi = max(0, h - ctx), min(len(msgs) - 1, h + ctx)
-        if spans and lo <= spans[-1][1] + 1:
-            spans[-1][1] = max(spans[-1][1], hi)
-        else:
-            spans.append([lo, hi])
-    hit_set = set(page)
-    lines = [
-        f"{_line(msgs[i], i in hit_set)}"
-        for lo, hi in spans for i in range(lo, hi + 1)
-    ]
 
-    def _d(i: int) -> str:
-        return _time.strftime("%m-%d", _time.localtime(msgs[i]["time"]))
+    with _connect() as conn:
+        stats = conn.execute(
+            f"SELECT count(*) AS total, min(time) AS first, max(time) AS last "
+            f"FROM chat_history WHERE {where}", args).fetchone()
+        total = stats["total"]
+        if not total:
+            return "total=0（没有匹配记录，可换关键词或筛选条件）"
+        page = conn.execute(
+            f"SELECT {_PREVIEW_FIELDS} FROM chat_history WHERE {where} "
+            "ORDER BY time DESC, id DESC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+        if not page:
+            return f"total={total}，但 offset={offset} 已超出范围。"
+        rows = {item["id"]: item for row in page for item in _nearby(conn, group_id, row, ctx)}
 
-    header = (f"total={total} 本次显示={len(page)} offset={offset} "
-              f"（关键词 {terms}；命中整体跨度 {_d(hits[0])}~{_d(hits[-1])}，"
-              f"本页 {_d(page[0])}~{_d(page[-1])}，取的是【最新】一批；"
-              f"● 为命中条，其余为上下文）")
-    # 命中远多于本页时必须显式警告：否则模型会把"这一页"当成"全部"，静默漏报。
-    warn = ""
+    hits = {row["id"] for row in page}
+    names = chat_rag._identity_sync(group_id)[0]
+    lines = [_line(row, row["id"] in hits, names)
+             for row in sorted(rows.values(), key=lambda row: (row["time"], row["id"]))]
+    first, last = [_time.strftime("%m-%d", _time.localtime(stats[key])) for key in ("first", "last")]
+    header = f"total={total} 本次显示={len(page)} offset={offset}（命中跨度 {first}~{last}，●为命中）"
     if total > len(page):
-        warn = (f"\n⚠ 命中 {total} 条，本页只是最新/靠后的 {len(page)} 条，**绝不是全部**。"
-                f"不要据此下结论：请改用更具体的关键词（单个地名/人名）缩小，"
-                f"或用 offset={offset + len(page)} 继续往更早翻。")
-    tail = ""
+        header += "\n本页仅是部分命中。涉及全体或总量时，请使用统计工具或继续分页。"
     if offset + len(page) < total:
-        tail = f"\n（还有 {total - offset - len(page)} 条更早的，可用 offset={offset + len(page)} 继续取）"
-    return header + warn + "\n" + "\n".join(lines) + tail
+        lines.append(f"下一页 offset={offset + len(page)}")
+    return header + "\n" + "\n".join(lines)
 
 
-def count_by(group_id: int, keyword: str, now: float | None = None) -> str:
-    """统计含关键词的消息总数，并按说话人给出计数（谁说得最多）。"""
+def read_message(group_id: int, record_id: int, offset: int = 0, now=None) -> str:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, name, uin, is_bot, content, raw_content, reply_message_id "
+            "FROM chat_history WHERE group_id=? AND id=?", (group_id, record_id)).fetchone()
+        if row is None:
+            return f"本群未找到记录 #{record_id}"
+        reply = None
+        if row["reply_message_id"]:
+            reply = conn.execute(
+                "SELECT id FROM chat_history WHERE group_id=? AND message_id=?",
+                (group_id, row["reply_message_id"])).fetchone()
+    content = row["content"]
+    offset = max(0, offset)
+    end = offset + PAGE_CHARS
+    names = chat_rag._identity_sync(group_id)[0]
+    lines = [f"记录 #{record_id} {_author(row, names)}：{content[offset:end]}"]
+    if row["reply_message_id"]:
+        target = f"记录 #{reply['id']}" if reply else "本群库中没有该条原消息"
+        lines.append(f"回复对象：{target}")
+    if refs := attachment_refs(row["raw_content"] or ""):
+        lines.append(f"附件：{refs}")
+    if end < len(content):
+        lines.append(f"下一段 offset={end}")
+    if row["raw_content"] is None:
+        lines.append("旧记录仅保留当时入库的正文。")
+    return "\n".join(lines)
+
+
+def read_context(group_id: int, record_id: int, count: int = 5, now=None) -> str:
+    count = max(0, min(count, 10))
+    with _connect() as conn:
+        row = conn.execute(
+            f"SELECT {_PREVIEW_FIELDS} FROM chat_history WHERE group_id=? AND id=?",
+            (group_id, record_id)).fetchone()
+        if row is None:
+            return f"本群未找到记录 #{record_id}"
+        rows = _nearby(conn, group_id, row, count)
+    names = chat_rag._identity_sync(group_id)[0]
+    return "\n".join(_line(item, item["id"] == record_id, names) for item in rows)
+
+
+def count_by(group_id: int, keyword: str, now: float | None = None, *,
+             include_bot: bool = False) -> str:
     terms = _split_terms(keyword)
     if not terms:
         return "（未提供关键词）"
-
-    msgs = _fetch_msgs(group_id, now)
-    if not msgs:
-        return "该群没有聊天记录。"
-
-    hits = [m for m in msgs if any(t in (m["content"] or "") for t in terms)]
-    if not hits:
+    ts = now if now is not None else _time.time()
+    matches = " OR ".join("instr(content, ?) > 0" for _ in terms)
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT uin, max(name) AS name, max(is_bot) AS is_bot, count(*) AS n "
+            "FROM chat_history WHERE group_id=? AND time>? AND (? OR is_bot=0) "
+            f"AND ({matches}) GROUP BY uin ORDER BY n DESC, uin",
+            (group_id, ts - CANDIDATE_HOURS * 3600, include_bot, *terms)).fetchall()
+    if not rows:
         return f"total=0（关键词 {terms} 无命中）。"
-
-    # 按 uin 计数：昵称只是标签，改过名不能被拆成两个"人"，撞名也不能并成一个
-    by_uin: dict[int, int] = {}
-    label: dict[int, str] = {}
-    for m in hits:
-        uin = int(m["uin"])
-        by_uin[uin] = by_uin.get(uin, 0) + 1
-        label[uin] = m["name"]
-    top = sorted(by_uin.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    detail = "、".join(f"{label[u]}×{c}" for u, c in top)
-    return f"total={len(hits)}（关键词 {terms}）\n按说话人：{detail}"
+    names = chat_rag._identity_sync(group_id)[0]
+    detail = "、".join(f"{_author(row, names)}×{row['n']}" for row in rows[:10])
+    return f"total={sum(row['n'] for row in rows)}（关键词 {terms}）\n按说话人：{detail}"
 
 
-# ── 供 LLM function-calling 用的 schema（OpenAI 风格）────────────────────────
-TOOL_SCHEMAS: list[dict] = [
-    {"type": "function", "function": {
-        "name": "search_messages",
-        "description": ("按关键词扫描该 QQ 群的历史消息，返回命中的单条消息（含少量上下文）。"
-                        "用于\"谁提过X\"\"谁在哪里\"\"有没有聊过X\"这类需要翻找全群的问题。"
-                        "命中多于 limit 时，**优先返回最新的那一批**，可用 offset 往更早翻。"
-                        "query 传**短关键词**（可空格分隔多个，任一命中即可），不要传整句问句；"
-                        "若返回 total=0，请换更短/更常见的词重试。"),
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "关键词，多个用空格分隔，如：回国 出国 留学"},
-            "limit": {"type": "integer", "description": "本页返回多少条命中（默认20，最大20）"},
-            "offset": {"type": "integer", "description": "翻页偏移，默认0"},
-            "context": {"type": "integer", "description": "每条命中附带上下各几条（默认1，0为不带）"},
-        }, "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "count_by",
-        "description": ("统计含某关键词的消息条数，并给出按说话人的计数（谁说得最多）。"
-                        "适合\"有多少人提过X\"\"谁最常提X\"这类统计问题。"),
-        "parameters": {"type": "object", "properties": {
-            "keyword": {"type": "string", "description": "关键词，多个用空格分隔"},
-        }, "required": ["keyword"]}}},
+def _schema(name: str, description: str, properties: dict, *required: str) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": list(required)},
+    }}
+
+
+_RECORD_ID = {"type": "integer", "description": "搜索结果 # 后的本地记录编号"}
+_PATH = {"type": "array", "items": {"type": "integer"},
+         "description": "照抄工具给出的附件 path，例如 [1] 或 [1, 3, 2]"}
+_OFFSET = {"type": "integer", "description": "偏移量，默认 0"}
+_LIMIT = {"type": "integer", "description": "本页条数"}
+
+TOOL_SCHEMAS = [
+    _schema("search_messages", "只查本群。多个短关键词任选命中。可按附件类型、发送者、时间或机器人发言检索，"
+            "有其他筛选时可省略关键词。查最近的机器人回答可用 from_bot=true。",
+            {"query": {"type": "string"}, "limit": _LIMIT, "offset": _OFFSET,
+             "context": {"type": "integer", "description": "每条命中前后带几条，默认 1，最大 3"},
+             "sender": {"type": "string", "description": "发送者的完整昵称，可用曾用名"},
+             "start": {"type": "string", "description": "起始时间，ISO 日期或时间"},
+             "end": {"type": "string", "description": "截止时间，不含该时刻"},
+             "kind": {"type": "string", "enum": ["image", "forward", "face"]},
+             "from_bot": {"type": "boolean", "description": "true 只查机器人，false 只查群友"}}),
+    _schema("count_by", "统计本群含关键词的消息条数及按说话人分布，默认只统计群友。",
+            {"keyword": {"type": "string"}, "include_bot": {"type": "boolean"}}, "keyword"),
+    _schema("read_message", "查看正文、回复对象和附件入口。长文按字符偏移继续。",
+            {"record_id": _RECORD_ID, "offset": _OFFSET}, "record_id"),
+    _schema("read_context", "查看指定记录的前后文。资源无法获取时用来找旁证。",
+            {"record_id": _RECORD_ID, "count": {"type": "integer"}}, "record_id"),
+    _schema("read_forward", "展开合并转发，分页查原发言者；需要某节点的完整正文用 node 和 char_offset。",
+            {"record_id": _RECORD_ID, "path": _PATH, "offset": _OFFSET, "limit": _LIMIT,
+             "node": {"type": "integer", "description": "单独读取的内部节点编号，从 1 开始"},
+             "char_offset": _OFFSET}, "record_id", "path"),
+    _schema("inspect_image", "读取指定图片并针对当前问题识图。只在有图片入口且问题需要时调用。",
+            {"record_id": _RECORD_ID, "path": _PATH}, "record_id", "path"),
 ]
 
-# 工具名 → 实现
 TOOL_FUNCS = {
-    "search_messages": search_messages,
-    "count_by": count_by,
+    "search_messages": search_messages, "count_by": count_by,
+    "read_message": read_message, "read_context": read_context,
 }
-
-# 各工具的合法参数名（模型给了多余/错名参数时按此剥离重试）
-_TOOL_ARGS = {
-    "search_messages": ("query", "limit", "offset", "context"),
-    "count_by": ("keyword",),
-}
+_TOOL_ARGS = {spec["function"]["name"]: spec["function"]["parameters"]["properties"]
+              for spec in TOOL_SCHEMAS}
 
 
 def identity_tool(bot_nick: str | None, asker_nick: str | None) -> tuple[list[dict], dict]:
@@ -203,8 +275,9 @@ def identity_tool(bot_nick: str | None, asker_nick: str | None) -> tuple[list[di
 
 async def _run_tool(fn, group_id: int, args: dict, now):
     """调用工具函数，兼容同步与异步实现。"""
-    result = fn(group_id, **(args or {}), now=now)
-    return await result if inspect.isawaitable(result) else result
+    if inspect.iscoroutinefunction(fn):
+        return await fn(group_id, **(args or {}), now=now)
+    return await asyncio.to_thread(fn, group_id, **(args or {}), now=now)
 
 
 async def dispatch(group_id: int, name: str, args: dict, now: float | None = None,

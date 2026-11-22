@@ -2,6 +2,7 @@ import asyncio
 import random
 import re
 import base64
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -19,6 +20,14 @@ class BotIdentity:
 
     uin: int
     name: str
+
+
+@dataclass(frozen=True)
+class SentGroupMessage:
+    group_id: int
+    message_id: int
+    content: str
+    time: float
 
 
 _client: httpx.AsyncClient | None = None
@@ -141,16 +150,33 @@ def custom_split(input_str, me: BotIdentity):
             for i in result if i]
 
 
+def _group_receipt(response: httpx.Response, group: int,
+                   content: str | None = None) -> SentGroupMessage | None:
+    try:
+        result = response.json()
+        if not response.is_success or result.get('retcode') != 0:
+            return None
+        data = result['data']
+        message_id = int(data['message_id'])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+    if not message_id:
+        return None
+    if content is None:
+        ref = data.get('res_id') or data.get('forward_id')
+        content = f"[CQ:forward,id={ref}]" if ref else "[CQ:forward]"
+    return SentGroupMessage(group, message_id, content, time.time())
+
+
 async def send_group_original(mes, group):
-    await _post('send_group_forward_msg', {"group_id": group, "messages": mes})
-    print(f"发送 {group} {mes}")
+    response = await _post('send_group_forward_msg', {"group_id": group, "messages": mes})
+    print(f"发送 {group} 合并转发（{len(mes)} 个节点）")
+    return _group_receipt(response, group)
 
 
 async def send_group(a, group, me: BotIdentity):
     a = auto_convert_images_to_base64(a)
-    await _post('send_group_forward_msg',
-                {"group_id": group, "messages": custom_split(a, me)})
-    print(f"发送 {group} {a}")
+    return await send_group_original(custom_split(a, me), group)
 
 
 async def send_private(a, qq, me: BotIdentity):
@@ -183,30 +209,29 @@ async def send_msg(resp_dict, me: BotIdentity):
     if (visible > 280 and "CQ:image" not in msg and "CQ:at" not in msg) \
             or visible > 1024 or DELIMITER in msg:
         if msg_type == Name.GROUP:
-            await send_group(msg, number, me)
+            return await send_group(msg, number, me)
         elif msg_type == Name.PRIVATE:
             await send_private(msg, number, me)
     else:
         endpoint = 'send_group_msg' if msg_type == Name.GROUP else 'send_msg'
-        msg = auto_convert_images_to_base64(msg)
-        payload = {'message': msg}
+        payload = {'message': auto_convert_images_to_base64(msg)}
         if msg_type == Name.GROUP:
             payload['group_id'] = number
         else:
             payload['user_id'] = number
 
-        await _post(endpoint, payload)
+        response = await _post(endpoint, payload)
         text = f"发送 POST /{endpoint} {payload}"
         if len(text) < 2000:
             print(text)
         else:
             print(text[:200])
+        if msg_type == Name.GROUP:
+            return _group_receipt(response, number, msg)
 
 
 async def recall(group, msg_id, qq):
-    await _post('send_group_forward_msg', {"group_id": group, "messages": [{"type": "node", "data": {
-        'uin': qq, 'id': msg_id}}]})
-    print(f"撤回 {group} {msg_id}")
+    return await send_group_original([{"type": "node", "data": {'uin': qq, 'id': msg_id}}], group)
 
 
 async def set_msg_emoji_like(message_id: int, emoji_id: str):

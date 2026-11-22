@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import httpx
 
+import chat_rag
 from helper_fun import get_user_nickname
 from bot.plugin import Deps, Feature, Matcher, register
 from bot.request import Outcome, Reply, Request
@@ -32,6 +34,20 @@ class FeatureAdmin(Feature):
         admin = req.admin
         super_admin = req.super_admin
         options = req.options
+
+        if msg == chat_rag.CLEAR_CHAT_COMMAND:
+            if qq != super_admin:
+                text = '权限不足'
+            elif not req.is_group or req.group_id <= 0:
+                text = '请在要清空记录的群内发送此指令'
+            else:
+                try:
+                    count = await chat_rag.clear_group(req.group_id)
+                    text = f'{chat_rag.CLEAR_CHAT_REPLY} {count} 条消息'
+                except sqlite3.Error:
+                    chat_rag.LOGGER.exception("清空群 %s 聊天记录失败", req.group_id)
+                    text = chat_rag.CLEAR_CHAT_ERROR
+            return Outcome.handled(Reply.same_conversation(req, text))
 
         if qq not in admin and qq != super_admin:
             cmd = msg.split(maxsplit=1)[0]

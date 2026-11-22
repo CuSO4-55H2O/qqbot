@@ -1,11 +1,4 @@
-"""自动记录群聊：没被任何功能消费的自然聊天进语料库。
-
-它是 AfterHook 而不是 Feature —— 它不认任何触发词，只是对「整轮功能链的结果」做观察。
-原先这段逻辑内联在 BotCore.handle 里，靠一个没有任何插件类的 FeatureName.CHAT_RECORD
-开关控制，所以它出现在用户可见的功能列表和管理命令里，却不是插件。
-
-开关仍然是 options.txt 里的 chat_record（用户可见名「聊天记录」），行为不变。
-"""
+"""由聊天记录开关控制的群消息入库。"""
 
 from __future__ import annotations
 
@@ -22,12 +15,18 @@ class AfterHookChatRecord(AfterHook):
     abstract = False
 
     async def after(self, req: Request, outcome: Outcome) -> None:
-        """只记录未被任何 feature 消费、也没有回应的自然群聊。"""
-        if not req.is_group or outcome.consumed or outcome.actions:
+        """记录收到的群消息，独立于功能是否接住这条消息。"""
+        if not req.is_group or not req.msg.strip():
             return
-        if req.qq in req.blacklist or DELIMITER in req.msg:
+        if (req.qq in req.blacklist or DELIMITER in req.msg
+                or req.msg.strip() == chat_rag.CLEAR_CHAT_COMMAND):
             return
         try:
-            await chat_rag.record_chat(req.group_id, req.qq, req.nickname, req.msg)
+            await chat_rag.record_chat(
+                req.group_id, req.qq, req.nickname,
+                req.raw_msg if req.raw_msg is not None else req.msg,
+                message_id=req.message_id, timestamp=req.timestamp,
+                is_bot=req.qq == req.own_id,
+            )
         except Exception as e:      # noqa: BLE001
             print(f"!!! 聊天记录写入失败 !!!\n{e}")

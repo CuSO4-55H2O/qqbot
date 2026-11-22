@@ -132,10 +132,11 @@ class BotCore:
         """把 NapCat 事件转成 Request。这是唯一的构造点。"""
         group_id = event.get('group_id', 0)
         is_group = event["message_type"] == Name.GROUP
+        raw = event.get('raw_message') or ''
         return Request(
             qq=event['sender']['user_id'],
             group_id=group_id,
-            msg=event['raw_message'].replace('\r\n', '\n'),
+            msg=raw.replace('\r\n', '\n'),
             msg_type=event["message_type"],
             nickname=event['sender']['nickname'],
             message_id=event.get('message_id', 0),
@@ -146,6 +147,8 @@ class BotCore:
             admin=tuple(self.roster.admins),
             blacklist=tuple(self.roster.blacklist),
             super_admin=self.super_admin,
+            timestamp=event.get('time'),
+            raw_msg=raw,
         )
 
     async def _run_chain(self, req: Request) -> Outcome:
@@ -195,20 +198,29 @@ class BotCore:
         发失败怎么办」就散落到各处，`Outcome.silent()` 也会变成谎话（明明发了
         却说没发），而发送节奏更是没法统管。
         """
+        sent = None
         if isinstance(out, Reply):
             if out.gap:
                 await asyncio.sleep(out.gap)
-            await send_msg(out.as_dict(), self.identity)
+            sent = await send_msg(out.as_dict(), self.identity)
         elif isinstance(out, Forward):
             if out.gap:
                 await asyncio.sleep(out.gap)
-            await send_group_original(list(out.nodes), out.number)
+            sent = await send_group_original(list(out.nodes), out.number)
         elif isinstance(out, EmojiLike):
             await set_msg_emoji_like(out.message_id, out.emoji_id)
         elif isinstance(out, Poke):
             await group_poke(out.qq, out.group_id)
         elif isinstance(out, Recall):
-            await recall(out.group_id, out.message_id, out.qq)
+            sent = await recall(out.group_id, out.message_id, out.qq)
+        if sent and self.store.effective(sent.group_id).get(FeatureName.CHAT_RECORD) == 1:
+            try:
+                await chat_rag.record_chat(
+                    sent.group_id, self.own_id, self.own_nickname, sent.content,
+                    message_id=sent.message_id, timestamp=sent.time, is_bot=True,
+                )
+            except Exception:
+                print(f"!!! 机器人发言入库失败 !!!\n{traceback.format_exc()}")
 
     async def _run_after_hooks(self, req: Request, outcome: Outcome) -> None:
         """功能链之后的观察者。跑在发消息之前 —— 记语料用的是原始消息。"""
@@ -236,5 +248,9 @@ class BotCore:
     async def handle(self, event):
         if event['post_type'] == 'message':
             await self._handle_message(event)
+        elif event['post_type'] == 'message_sent':
+            if (event.get('message_type') == Name.GROUP
+                    and event.get('sender', {}).get('user_id') == self.own_id):
+                await self._run_after_hooks(self._build_request(event), Outcome.silent())
         else:
             await self._handle_event(event)

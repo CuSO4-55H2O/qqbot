@@ -301,5 +301,8 @@ def format_context(compressed: Sequence[Document]) -> str:
         else:
             ts = full
             last_day = day
-        parts[-1].append(f"{ts} {d.metadata['name']}: {content}")
+        name = d.metadata["name"]
+        if d.metadata.get("is_bot"):
+            name += "（机器人）"
+        parts[-1].append(f"{ts} {name}: {content}")
     return "\n\n".join("\n".join(block) for block in parts)

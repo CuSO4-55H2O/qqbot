@@ -30,13 +30,29 @@ async def coin():
     return bank
 
 
-async def get_message(id):
+async def get_message(id, *, timeout=None):
     client = await get_client()
     payload = json.dumps({
         "message_id": id
     })
-    response = await client.post(f"{base_url}/get_msg", data=payload)
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    response = await client.post(f"{base_url}/get_msg", data=payload, **kwargs)
     return response.json()['data']
+
+
+async def get_forward_messages(forward_id: str) -> list | None:
+    client = await get_client()
+    response = await client.post(f"{base_url}/get_forward_msg",
+                                 json={"message_id": forward_id, "id": forward_id}, timeout=10)
+    response.raise_for_status()
+    result = response.json()
+    if result.get("retcode") != 0:
+        return None
+    data = result.get("data")
+    if isinstance(data, list):
+        return data
+    messages = data.get("messages") if isinstance(data, dict) else None
+    return messages if isinstance(messages, list) else None
 
 
 async def get_user_nickname(user_id: int) -> str:

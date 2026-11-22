@@ -1,8 +1,8 @@
 """群消息 dict ↔ langchain_core Document 的转换。
 
     page_content = 消息纯文本
-    metadata     = {id, group_id, uin, name, time}（其余业务字段都在 metadata）
-顺序语义：窗口消息按 id 升序排列，Document 列表顺序即窗口下标顺序 ——
+    metadata     = {id, group_id, uin, name, time, is_bot}
+顺序语义：窗口消息按发送时间排列，Document 列表顺序即窗口下标顺序 ——
 下游（集群扩展、向量对齐）都按下标取数，所以这个顺序不能乱。
 """
 
@@ -18,7 +18,7 @@ def msg_to_doc(msg: dict) -> Document:
     """把一条 chat_history 行 dict 转成 Document。"""
     return Document(
         page_content=str(msg.get("content") or ""),
-        metadata={f: msg[f] for f in MSG_FIELDS},
+        metadata={**{f: msg[f] for f in MSG_FIELDS}, "is_bot": bool(msg.get("is_bot"))},
     )
 
 

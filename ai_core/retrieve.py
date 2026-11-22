@@ -21,21 +21,22 @@ from ai_core.vectorstore import WindowVectorStore
 
 
 def _fetch_window(group_id: int, time_range, now: float):
-    """按群 + 时间窗口取候选（≤CANDIDATE_MAX，id 升序）。空返回 None。"""
+    """按群和时间窗口取候选，顺序按发送时间和记录 ID，空返回 None。"""
+    fields = "id, group_id, uin, name, content, time, is_bot"
     conn = chat_rag._connect()
     try:
         if time_range:
             start, end = time_range
             rows = conn.execute(
-                "SELECT * FROM chat_history WHERE group_id=? AND time>=? AND time<? "
-                "ORDER BY id DESC LIMIT ?",
+                f"SELECT {fields} FROM chat_history WHERE group_id=? AND time>=? AND time<? "
+                "ORDER BY time DESC, id DESC LIMIT ?",
                 (group_id, start, end, CANDIDATE_MAX),
             ).fetchall()
         else:
             cutoff = now - CANDIDATE_HOURS * 3600
             rows = conn.execute(
-                "SELECT * FROM chat_history WHERE group_id=? AND time>? "
-                "ORDER BY id DESC LIMIT ?",
+                f"SELECT {fields} FROM chat_history WHERE group_id=? AND time>? "
+                "ORDER BY time DESC, id DESC LIMIT ?",
                 (group_id, cutoff, CANDIDATE_MAX),
             ).fetchall()
     finally:

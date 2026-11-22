@@ -39,6 +39,8 @@ class Request:
     admin: tuple[int, ...]
     blacklist: tuple[int, ...]
     super_admin: int
+    timestamp: float | None = None
+    raw_msg: str | None = None
 
     @property
     def is_group(self) -> bool:
