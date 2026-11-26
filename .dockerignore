@@ -1,0 +1,25 @@
+# 构建上下文是仓库根。服务器的挂载卷在仓库外。
+.git
+.github
+.gitignore
+.idea
+.venv
+Dockerfile
+.dockerignore
+README.md
+legacy
+tests
+dev_harness
+**/__pycache__
+**/*.pyc
+
+# 构建不需要运行时密钥、数据库和聊天日志。
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.log
