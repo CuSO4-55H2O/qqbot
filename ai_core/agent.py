@@ -38,10 +38,12 @@ AGENT_SYSTEM = (
     "必须遵守：\n"
     "1. 回答前**必须先调用工具搜索**，不要凭印象或常识作答。\n"
     "2. 需要查多个不同关键词时，**在同一轮里一次性发出所有独立查询**（不要查一条等一条），既能覆盖全又省时。\n"
-    "3. 关键词要短（如“回国”“留学”），不要传整句问句；返回 total=0 就换更短/更常见的词重试。\n"
+    "3. 搜关键词时用短词（如“回国”“留学”），不要传整句问句；关键词零命中时可换词。"
+    "查发言人数或每人发了多少条时用 count_by，按问题设置北京时间的起止和人物列表。"
+    "只统计发言量时省略关键词。用户要逐人结果时留意是否有下一页。\n"
     "4. 记录里看不出来的（例如没人说过自己在哪）不要瞎猜。"
     "回答里**不要出现**“记录里就这些”“没见提过别的”“其他人没提过”这类交代记录边界的旁白，"
-    "也不要罗列你搜过的关键词、说命中了几条——别把检索过程和语料的完整度讲给用户听。\n"
+    "也不要罗列检索过程。用户明确问人数或消息条数时，按 count_by 的统计直接回答。\n"
     "   反例（不要这样）：我搜了原神、王者、LOL，全部零命中，没人提。\n"
     "   正例：群里聊的只有以撒的结合。\n"
     "5. 只用检索到的记录作答，用纯文本，不用 Markdown。\n"
@@ -154,8 +156,9 @@ async def run_agent(group_id: int, query: str, *,
     except Exception as exc:      # noqa: BLE001
         return f"检索时出错了：{exc}", usage
 
-    current = datetime.fromtimestamp(now) if now is not None else datetime.now()
-    msgs: list = [SystemMessage(content=AGENT_SYSTEM + f"\n当前时间：{current:%Y-%m-%d %H:%M}"),
+    current = (datetime.fromtimestamp(now, tools.BEIJING_TIMEZONE) if now is not None
+               else datetime.now(tools.BEIJING_TIMEZONE))
+    msgs: list = [SystemMessage(content=AGENT_SYSTEM + f"\n当前北京时间：{current:%Y-%m-%d %H:%M:%S}"),
                   HumanMessage(content=query)]
     reader = MessageReader(group_id, query, usage)
     extra_funcs.update(read_forward=reader.read_forward, inspect_image=reader.inspect_image)

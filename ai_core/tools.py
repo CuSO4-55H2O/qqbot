@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import inspect
 import re
 import time as _time
@@ -25,6 +26,9 @@ from ai_core.message_reader import PAGE_CHARS, attachment_refs
 CONTEXT_LINES = 1        # 命中条上下各带几条
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 20           # 聚合扫描靠"多轮换词"，不靠单次返回多；上限压小以控 token
+COUNT_DEFAULT_LIMIT = 50
+COUNT_MAX_LIMIT = 100
+BEIJING_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def _split_terms(query: str) -> list[str]:
@@ -79,8 +83,11 @@ def _nearby(conn, group_id: int, row, count: int) -> list:
     return [*reversed(before), row, *after]
 
 
-def _time_bound(date_text: str) -> float:
-    return datetime.fromisoformat(date_text).timestamp()
+def _time_bound(date_text: str, default_timezone: timezone | None = None) -> float:
+    parsed = datetime.fromisoformat(date_text)
+    if parsed.tzinfo is None and default_timezone is not None:
+        parsed = parsed.replace(tzinfo=default_timezone)
+    return parsed.timestamp()
 
 
 def search_messages(group_id: int, query: str = "", limit: int = DEFAULT_LIMIT,
@@ -189,24 +196,75 @@ def read_context(group_id: int, record_id: int, count: int = 5, now=None) -> str
     return "\n".join(_line(item, item["id"] == record_id, names) for item in rows)
 
 
-def count_by(group_id: int, keyword: str, now: float | None = None, *,
-             include_bot: bool = False) -> str:
+def count_by(group_id: int, keyword: str = "", now: float | None = None, *,
+             include_bot: bool = False, start: str | None = None, end: str | None = None,
+             senders: list[str] | None = None, limit: int = COUNT_DEFAULT_LIMIT,
+             offset: int = 0) -> str:
+    """按时间、人物和关键词筛选本群消息，再按 QQ 号汇总。"""
     terms = _split_terms(keyword)
-    if not terms:
-        return "（未提供关键词）"
-    ts = now if now is not None else _time.time()
-    matches = " OR ".join("instr(content, ?) > 0" for _ in terms)
+    start, end = (start or "").strip(), (end or "").strip()
+    try:
+        since = _time_bound(start, BEIJING_TIMEZONE) if start else None
+        until = _time_bound(end, BEIJING_TIMEZONE) if end else None
+    except ValueError:
+        return "（时间格式用 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SS）"
+    if since is not None and until is not None and since >= until:
+        return "（起始时间必须早于截止时间）"
+    if since is None and until is None:
+        ts = now if now is not None else _time.time()
+        since = ts - CANDIDATE_HOURS * 3600
+
+    conditions = ["group_id=?", "(? OR is_bot=0)"]
+    args = [group_id, include_bot]
+    if since is not None:
+        conditions.append("time>=?")
+        args.append(since)
+    if until is not None:
+        conditions.append("time<?")
+        args.append(until)
+    if terms:
+        matches = " OR ".join("instr(content, ?) > 0" for _ in terms)
+        conditions.append(f"({matches})")
+        args.extend(terms)
+    if isinstance(senders, str):
+        senders = [senders]
+    sender_names = list(dict.fromkeys(name for item in senders or [] if (name := item.strip())))
+    if sender_names:
+        placeholders = ", ".join("?" for _ in sender_names)
+        conditions.append(
+            f"(name IN ({placeholders}) OR uin IN "
+            f"(SELECT uin FROM user_identity WHERE group_id=? AND alias IN ({placeholders})))")
+        args.extend([*sender_names, group_id, *sender_names])
+
+    where = " AND ".join(conditions)
     with _connect() as conn:
         rows = conn.execute(
             "SELECT uin, max(name) AS name, max(is_bot) AS is_bot, count(*) AS n "
-            "FROM chat_history WHERE group_id=? AND time>? AND (? OR is_bot=0) "
-            f"AND ({matches}) GROUP BY uin ORDER BY n DESC, uin",
-            (group_id, ts - CANDIDATE_HOURS * 3600, include_bot, *terms)).fetchall()
+            f"FROM chat_history WHERE {where} GROUP BY uin ORDER BY n DESC, uin",
+            args).fetchall()
     if not rows:
-        return f"total=0（关键词 {terms} 无命中）。"
+        return "total=0 人数=0（当前条件没有匹配消息）。"
+
+    limit = max(1, min(int(limit or COUNT_DEFAULT_LIMIT), COUNT_MAX_LIMIT))
+    offset = max(0, int(offset or 0))
+    header = f"total={sum(row['n'] for row in rows)} 人数={len(rows)}"
+    page = rows[offset:offset + limit]
+    if not page:
+        return f"{header}，offset={offset} 已超出范围。"
+
     names = chat_rag._identity_sync(group_id)[0]
-    detail = "、".join(f"{_author(row, names)}×{row['n']}" for row in rows[:10])
-    return f"total={sum(row['n'] for row in rows)}（关键词 {terms}）\n按说话人：{detail}"
+    labels = Counter(_author(row, names) for row in rows)
+    detail = []
+    for row in page:
+        label = _author(row, names)
+        if labels[label] > 1:
+            label += f"（QQ {row['uin']}）"
+        detail.append(f"{label}×{row['n']}")
+    displayed = offset + len(page)
+    lines = [f"{header}，本次显示第 {offset + 1}–{displayed} 人", f"按说话人：{'、'.join(detail)}"]
+    if displayed < len(rows):
+        lines.append(f"还有 {len(rows) - displayed} 人，下一页 offset={displayed}。")
+    return "\n".join(lines)
 
 
 def _schema(name: str, description: str, properties: dict, *required: str) -> dict:
@@ -232,8 +290,16 @@ TOOL_SCHEMAS = [
              "end": {"type": "string", "description": "截止时间，不含该时刻"},
              "kind": {"type": "string", "enum": ["image", "forward", "face"]},
              "from_bot": {"type": "boolean", "description": "true 只查机器人，false 只查群友"}}),
-    _schema("count_by", "统计本群含关键词的消息条数及按说话人分布，默认只统计群友。",
-            {"keyword": {"type": "string"}, "include_bot": {"type": "boolean"}}, "keyword"),
+    _schema("count_by", "统计本群的发言人数、总消息数及每个人的消息条数，默认只统计群友。"
+            "关键词可留空以统计所有消息。可同时限定时间和多人，人数较多时用 offset 翻页。",
+            {"keyword": {"type": "string", "description": "多个短关键词任选命中，省略或为空时统计所有消息"},
+             "include_bot": {"type": "boolean", "description": "是否统计机器人消息，默认 false"},
+             "start": {"type": "string", "description": "北京时间起点（包含），ISO 日期或时间"},
+             "end": {"type": "string", "description": "北京时间终点（不含），ISO 日期或时间"},
+             "senders": {"type": "array", "items": {"type": "string"},
+                         "description": "限定群友的完整昵称或曾用名，空数组表示不限"},
+             "limit": {"type": "integer", "description": "本页人数，默认 50，最大 100"},
+             "offset": _OFFSET}),
     _schema("read_message", "查看正文、回复对象和附件入口。长文按字符偏移继续。",
             {"record_id": _RECORD_ID, "offset": _OFFSET}, "record_id"),
     _schema("read_context", "查看指定记录的前后文。资源无法获取时用来找旁证。",
